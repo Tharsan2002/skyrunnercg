@@ -156,6 +156,7 @@ public:
 struct PlayerState {
     float x, y;           // world position
     float vx, vy;         // velocity
+    float targetSpeedX;   // desired horizontal speed from input
     float angle;          // rotation (for coin/wheel)
     bool  onGround;
     bool  facingRight;
@@ -164,32 +165,90 @@ struct PlayerState {
     int   squashTimer;    // frames remaining for squash
     int   stretchTimer;
     bool  isDashing;
+    int   dashTimer;
+    int   dashCooldown;
+
+    // ── Pillar 1: Advanced Physics fields ─────────────────
+    float coyoteTimer;        // time left to jump after leaving ledge
+    float jumpBufferTimer;    // time left for buffered jump input
+    bool  jumpHeld;           // is jump key currently held
+    bool  isWallSliding;      // sliding down a wall
+    int   wallContactDir;     // -1 = wall left, +1 = wall right, 0 = none
+    float leanAngle;          // forward tilt degrees when running
+    bool  didJump;            // set on jump(), cleared by gameloop
+    float squashTimerDt;      // dt-based squash countdown (seconds)
+    float squashAmount;       // interpolated squash 1.0=full, 0.0=none
 
     // Composite transform for current frame
     Mat3 worldTransform;
 
     PlayerState()
-        : x(100), y(200), vx(0), vy(0), angle(0),
+                : x(100), y(200), vx(0), vy(0), targetSpeedX(0), angle(0),
           onGround(false), facingRight(true),
           isSquashed(false), isStretched(false),
-          squashTimer(0), stretchTimer(0), isDashing(false) {}
+                    squashTimer(0), stretchTimer(0), isDashing(false),
+                    dashTimer(0), dashCooldown(0),
+          coyoteTimer(0), jumpBufferTimer(0), jumpHeld(false),
+          isWallSliding(false), wallContactDir(0), leanAngle(0),
+          didJump(false), squashTimerDt(0), squashAmount(0) {}
 
     // ── 3g. Update physics with delta-time ────────────────────
     // Variable-distance per frame (not fixed stepping) to simulate
     // realistic gravity, deceleration, player inertia.
+    // Pillar 1: asymmetric gravity, coyote time, jump buffer,
+    //           wall slide, air resistance, running lean.
     void update(float dt, float gravity = 600.0f) {
-        const float friction   = 0.85f;
-        const float maxSpeedX  = isDashing ? 320.0f : 200.0f;
+        const float maxSpeedX   = isDashing ? 320.0f : 220.0f;
+        const float accelGround = 2200.0f;
+        const float accelAir    = 1200.0f;
 
-        // Gravity (only when airborne)
-        if (!onGround) vy -= gravity * dt;
+        // ── Pillar 1: Coyote time countdown ───────────────────
+        if (coyoteTimer > 0) coyoteTimer -= dt;
 
-        // Horizontal friction
-        vx *= friction;
+        // ── Pillar 1: Jump buffer countdown ───────────────────
+        if (jumpBufferTimer > 0) jumpBufferTimer -= dt;
+
+        // ── Pillar 1: Asymmetric gravity + variable jump height
+        // 1.0x rising (held), 2.0x rising (released), 1.6x falling
+        if (!onGround) {
+            float gravMult = 1.0f;
+            if (vy < 0)               gravMult = 1.6f;  // falling
+            else if (!jumpHeld)       gravMult = 2.0f;  // rising, released
+            vy -= gravity * gravMult * dt;
+        }
+
+        // ── Pillar 1: Wall slide — slow descent ──────────────
+        if (isWallSliding && vy < -80.0f) {
+            vy = -80.0f;
+        }
+
+        // Smoothly approach target horizontal speed
+        float accel = onGround ? accelGround : accelAir;
+        float dv = targetSpeedX - vx;
+        float maxDv = accel * dt;
+        if (dv >  maxDv) dv =  maxDv;
+        if (dv < -maxDv) dv = -maxDv;
+        vx += dv;
+
+        // ── Pillar 1: Air resistance ──────────────────────────
+        // 15% per-frame drag when airborne with no directional input
+        if (fabsf(targetSpeedX) < 1.0f) {
+            if (onGround) {
+                vx *= 0.86f;
+            } else {
+                vx *= powf(0.85f, dt * 60.0f);  // dt-normalised
+            }
+        }
 
         // Clamp speed
         if (vx >  maxSpeedX) vx =  maxSpeedX;
         if (vx < -maxSpeedX) vx = -maxSpeedX;
+
+        if (dashTimer > 0) {
+            dashTimer--;
+            if (dashTimer == 0) isDashing = false;
+        }
+        if (dashCooldown > 0) dashCooldown--;
 
         // Move
         x += vx * dt;
@@ -199,29 +258,110 @@ struct PlayerState {
         if (vx > 10)  facingRight = true;
         if (vx < -10) facingRight = false;
 
-        // Squash & Stretch timers
-        if (squashTimer  > 0) { squashTimer--;  isSquashed  = squashTimer>0; }
+        // ── Pillar 1: dt-based landing squash (80ms) ──────────
+        if (squashTimerDt > 0) {
+            squashTimerDt -= dt;
+            if (squashTimerDt < 0) squashTimerDt = 0;
+            squashAmount = squashTimerDt / 0.08f;
+            isSquashed = true;
+        } else {
+            squashAmount = 0;
+            isSquashed = false;
+        }
         if (stretchTimer > 0) { stretchTimer--; isStretched = stretchTimer>0; }
 
-        // Build composite transform for this frame
-        // Scale (squash/stretch) → then translate to world pos
-        float sy = isSquashed ? 0.6f : (isStretched ? 1.4f : 1.0f);
-        float sx = isSquashed ? 1.3f : (isStretched ? 0.8f : 1.0f);
-        if (!facingRight) sx = -sx;   // flip via reflection
+        // ── Pillar 1: Running lean ────────────────────────────
+        // Tilt forward 8 deg at full speed, upright at idle
+        float speedRatio = fabsf(vx) / 220.0f;
+        if (speedRatio > 1.0f) speedRatio = 1.0f;
+        float targetLean = speedRatio * (facingRight ? -8.0f : 8.0f);
+        leanAngle += (targetLean - leanAngle) * 0.15f;
 
-        worldTransform = Transform::composite(x, y, 0.0f, sx, sy);
+        // Build composite transform for this frame
+        float sy = 1.0f, sx = 1.0f;
+        if (isSquashed) {
+            sx = 1.0f + 0.3f * squashAmount;
+            sy = 1.0f - 0.3f * squashAmount;
+        } else if (isStretched) {
+            sx = 0.8f; sy = 1.4f;
+        }
+        if (!facingRight) sx = -sx;
+
+        worldTransform = Transform::composite(x, y, leanAngle, sx, sy);
     }
 
-    void jump()  { if (onGround) { vy = 380.0f; onGround = false; } }
-    void moveLeft()  { vx -= 60.0f; }
-    void moveRight() { vx += 60.0f; }
+    // ── Pillar 1: Jump with coyote time + jump buffer ─────────
+    void jump() {
+        if (onGround || coyoteTimer > 0) {
+            vy = 380.0f;
+            onGround = false;
+            coyoteTimer = 0;
+            jumpHeld = true;
+            jumpBufferTimer = 0;
+            didJump = true;
+        } else {
+            jumpBufferTimer = 0.08f;  // buffer for 80ms
+        }
+    }
 
-    // Called when player hits ground — trigger squash
+    // ── Pillar 1: Wall jump — leap away from wall ─────────────
+    void wallJump() {
+        if (isWallSliding) {
+            vy = 340.0f;
+            vx = (wallContactDir > 0) ? -200.0f : 200.0f;
+            facingRight = (wallContactDir <= 0);
+            onGround = false;
+            isWallSliding = false;
+            wallContactDir = 0;
+            coyoteTimer = 0;
+            jumpHeld = true;
+            jumpBufferTimer = 0;
+            didJump = true;
+        }
+    }
+
+    // ── Pillar 1: Variable jump height — cut velocity on release
+    void releaseJump() {
+        jumpHeld = false;
+        if (!onGround && vy > 0) {
+            vy *= 0.5f;   // halve upward velocity for shorter jump
+        }
+    }
+    void moveLeft()  { targetSpeedX = isDashing ? -320.0f : -200.0f; }
+    void moveRight() { targetSpeedX = isDashing ?  320.0f :  200.0f; }
+    void idle()      { targetSpeedX = 0.0f; }
+
+    void dash() {
+        if (dashCooldown > 0) return;
+        isDashing = true;
+        dashTimer = 10;
+        dashCooldown = 55;
+        targetSpeedX = facingRight ? 320.0f : -320.0f;
+        vx = targetSpeedX;
+    }
+
+    // Called when player hits ground — trigger squash + check buffer
     void land() {
         vy = 0;
         onGround = true;
-        isSquashed  = true;
-        squashTimer = 8;    // 8 frames of squash
+        coyoteTimer = 0;
+        isWallSliding = false;
+
+        // Pillar 1: dt-based landing squash (80ms, 1.3w × 0.7h)
+        squashTimerDt = 0.08f;
+        squashAmount = 1.0f;
+        isSquashed = true;
+
+        // Pillar 1: Jump buffer — auto-jump if pressed recently
+        if (jumpBufferTimer > 0) {
+            jumpBufferTimer = 0;
+            vy = 380.0f;
+            onGround = false;
+            jumpHeld = true;
+            squashTimerDt = 0;
+            squashAmount = 0;
+            isSquashed = false;
+        }
     }
 
     // Called when sprinting fast — trigger stretch
