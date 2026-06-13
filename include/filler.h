@@ -149,13 +149,20 @@ public:
     // The player is defined as a set of polygons so scanline fill
     // can be demonstrated for the body, legs, arms.
     static void drawPlayer(int px, int py, bool facingRight,
-                           bool isSquashed, bool isStretched) {
+                           bool isSquashed, bool isStretched,
+                           float squashAmount = 1.0f) {
         float scaleY = 1.0f;
-        if (isSquashed)   scaleY = 0.6f;  // squash on landing
-        if (isStretched)  scaleY = 1.4f;  // stretch on sprint
+        float scaleX = 1.0f;
+        // Pillar 1: smooth interpolated squash (1.3w, 0.7h → 1.0, 1.0)
+        if (isSquashed) {
+            scaleX = 1.0f + 0.3f * squashAmount;   // up to 1.3
+            scaleY = 1.0f - 0.3f * squashAmount;    // down to 0.7
+        }
+        if (isStretched) { scaleX = 0.8f; scaleY = 1.4f; }
 
         int bh = (int)(40 * scaleY); // body height
-        int bw = 24;
+        int bw = (int)(24 * scaleX); // body width (squash widens)
+        if (bw < 16) bw = 16;        // minimum width
 
         // Body (solid blue rectangle via scanline)
         std::vector<Point2D> body = {

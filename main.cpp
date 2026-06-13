@@ -19,7 +19,7 @@ static GameState g_game;
 // Keyboard state (true = held)
 static bool keyLeft  = false;
 static bool keyRight = false;
-static bool keyUp    = false;
+static bool keyUpArrow = false;
 static bool keySpace = false;
 
 // Time tracking for delta-time
@@ -50,7 +50,7 @@ void display() {
         for (int i = 0; i < 5; i++)
             Renderer::filledCircle(200 + i*80, WIN_H/2+25, 6, YELLOW);
         GameState::drawText("SKY RUNNER - PRESS SPACE TO START", 140, WIN_H/2+20, WHITE);
-        GameState::drawText("ARROWS = MOVE   SPACE = JUMP", 160, WIN_H/2, SKYBLUE);
+        GameState::drawText("ARROWS = MOVE   SPACE = JUMP   X = DASH", 110, WIN_H/2, SKYBLUE);
 
     } else if (g_game.phase == GameState::WIN) {
         Filler::fillRect(0, 0, WIN_W, WIN_H, {0.0f, 0.3f, 0.1f});
@@ -87,6 +87,7 @@ void timer(int) {
         // Apply held keys each frame
         if (keyLeft)  g_game.player.moveLeft();
         if (keyRight) g_game.player.moveRight();
+        if (!keyLeft && !keyRight) g_game.player.idle();
 
         g_game.update(dt);
     }
@@ -101,8 +102,15 @@ void keyDown(unsigned char key, int, int) {
         if (g_game.phase == GameState::MENU) {
             g_game.init();
         } else if (g_game.phase == GameState::PLAYING) {
-            g_game.player.jump();
+            // Pillar 1: wall jump takes priority when sliding
+            if (g_game.player.isWallSliding)
+                g_game.player.wallJump();
+            else
+                g_game.player.jump();
         }
+    }
+    if ((key == 'x' || key == 'X') && g_game.phase == GameState::PLAYING) {
+        g_game.player.dash();
     }
     if (key == 'r' || key == 'R') {
         if (g_game.phase == GameState::WIN  ||
@@ -116,13 +124,35 @@ void keyDown(unsigned char key, int, int) {
 void specialDown(int key, int, int) {
     if (key == GLUT_KEY_LEFT)  keyLeft  = true;
     if (key == GLUT_KEY_RIGHT) keyRight = true;
-    if (key == GLUT_KEY_UP)    { keyUp = true; g_game.player.jump(); }
+    if (key == GLUT_KEY_UP) {
+        keyUpArrow = true;
+        if (g_game.phase == GameState::PLAYING) {
+            if (g_game.player.isWallSliding)
+                g_game.player.wallJump();
+            else
+                g_game.player.jump();
+        }
+    }
 }
 
 void specialUp(int key, int, int) {
     if (key == GLUT_KEY_LEFT)  keyLeft  = false;
     if (key == GLUT_KEY_RIGHT) keyRight = false;
-    if (key == GLUT_KEY_UP)    keyUp    = false;
+    if (key == GLUT_KEY_UP) {
+        keyUpArrow = false;
+        // Pillar 1: variable jump height on release
+        if (g_game.phase == GameState::PLAYING)
+            g_game.player.releaseJump();
+    }
+}
+
+// ── Pillar 1: Regular key release callback ────────────────
+void keyRelease(unsigned char key, int, int) {
+    if (key == ' ') {
+        keySpace = false;
+        if (g_game.phase == GameState::PLAYING)
+            g_game.player.releaseJump();
+    }
 }
 
 // ── Program entry ─────────────────────────────────────────────
@@ -144,6 +174,7 @@ int main(int argc, char** argv) {
     glutKeyboardFunc(keyDown);
     glutSpecialFunc(specialDown);
     glutSpecialUpFunc(specialUp);
+    glutKeyboardUpFunc(keyRelease);    // Pillar 1: variable jump height
 
     g_lastTime = glutGet(GLUT_ELAPSED_TIME);
     glutTimerFunc(16, timer, 0);   // start game loop
